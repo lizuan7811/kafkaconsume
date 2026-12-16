@@ -40,7 +40,9 @@ public class BasicConsumer {
                     String msgKey = record.key();
                     String msgValue = record.value();
                     System.out.println(topic + "-" + partition + "-" + offset + " : (" + record.key() + ", " + record.value() + ")");
+
                     atomicTransaction(msgKey, "ACC-001", BigDecimal.valueOf(10234));
+
                 }
                 try {
                     consumer.commitSync();
@@ -66,21 +68,53 @@ public class BasicConsumer {
         Connection connection = connectElement.getConnection();
         boolean originalAutoCommit = connection.getAutoCommit();
 
+        int maxRetries = 3;
+        boolean committed = false;
+        Exception lastException = null;
+
         try {
             connection.setAutoCommit(false);
 
-            insertProcessedMessage(connection, msgId);
-            insertTransferLedgerMessage(connection, msgId, acctId, amount);
-            updateAccountBalance(connection, acctId, amount);
+            for (int attempt = 1; attempt <= maxRetries; attempt++) {
+                try {
+                    insertProcessedMessage(connection, msgId);
+                    insertTransferLedgerMessage(connection, msgId, acctId, amount);
+                    updateAccountBalance(connection, acctId, amount);
+                    connection.commit();
+                    committed = true;
+                    break;
+                } catch (SQLException e) {
+                    lastException = e;
+                    try {
+                        connection.rollback();
+                    } catch (SQLException rollbackEx) {
+                        e.addSuppressed(rollbackEx);
+                    }
 
-            connection.commit();
-        } catch (Exception e) {
-            try {
-                connection.rollback();
-            } catch (SQLException rollbackEx) {
-                e.addSuppressed(rollbackEx);
+
+                    if ("23505".equals(e.getSQLState())) {
+                        System.out.println("Duplicate message_id ignored:" + msgId);
+                        return;
+                    }
+                    System.err.printf("Attempt %d/%d failed for msgId=%s: %s %n", attempt, maxRetries, msgId, e.getMessage());
+                } catch (Exception e) {
+                    lastException = e;
+                    try {
+                        connection.rollback();
+                    } catch (SQLException rollbackEx) {
+                        e.addSuppressed(rollbackEx);
+                    }
+                }
             }
-            throw e;
+
+            if (!committed && lastException != null) {
+                if (lastException instanceof SQLException sqlEx) {
+                    throw sqlEx;
+                }
+                throw new SQLException("Transaction failed after" + maxRetries + "attempts", lastException);
+            }
+
+
         } finally {
             try {
                 connection.setAutoCommit(originalAutoCommit);
