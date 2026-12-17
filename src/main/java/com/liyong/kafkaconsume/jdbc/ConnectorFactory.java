@@ -1,21 +1,34 @@
 package com.liyong.kafkaconsume.jdbc;
 
+import com.liyong.kafkaconsume.config.ConfigLoader;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class ConnectorFactory {
-    private static final String JDBC_URL = "jdbc:postgresql://192.168.126.128:30511/kafka";
-    private static final String DB_USER = "zenalert";
-    private static final String DB_PASSWORD = "zenalert";
-    private static final SecureRandom RANDOM = new SecureRandom();
+    private static Properties properties;
+
+    private static String JDBC_URL;
+    private static String DB_USER;
+    private static String DB_PASSWORD;
+    private final static SecureRandom RANDOM = new SecureRandom();
+
+    static {
+        properties = ConfigLoader.loadFromClassPath("application.properties");
+        JDBC_URL = properties.getProperty("JDBC_URL");
+        DB_USER = properties.getProperty("DB_USER");
+        DB_PASSWORD = properties.getProperty("DB_PASSWORD");
+    }
+
 
     private final Map<Long, Connection> connMap = new ConcurrentHashMap<>();
 

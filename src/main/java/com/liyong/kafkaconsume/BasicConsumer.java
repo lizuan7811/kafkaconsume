@@ -1,8 +1,9 @@
 package com.liyong.kafkaconsume;
 
-import com.liyong.kafkaconsume.jdbc.ConnectorFactory;
 import org.apache.kafka.clients.consumer.*;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.record.TimestampType;
+import com.liyong.kafkaconsume.jdbc.ConnectorFactory;
 
 import java.math.BigDecimal;
 import java.sql.Connection;
@@ -12,6 +13,10 @@ import java.time.Duration;
 import java.util.*;
 
 public class BasicConsumer {
+    private static final String SQL_STATE_UNIQUE_VIOLATION = "23505";
+    private static final String SQL_STATE_NUMERIC_OVERFLOW = "22003";
+    private static final String SQL_STATE_DEADLOCK = "40P01";
+
     public static void main(String[] args) {
         Properties props = new Properties();
         props.put("bootstrap.servers", "192.168.126.128:30092");
@@ -41,16 +46,17 @@ public class BasicConsumer {
                     String msgValue = record.value();
                     System.out.println(topic + "-" + partition + "-" + offset + " : (" + record.key() + ", " + record.value() + ")");
 
-                    atomicTransaction(msgKey, "ACC-001", BigDecimal.valueOf(10234));
+                    atomicTransaction(msgKey, msgValue);
 
-                }
-                try {
-                    consumer.commitSync();
-                } catch (CommitFailedException commitFailedException) {
-                    System.err.println("Commit failed: " + commitFailedException.getMessage());
-                    commitFailedException.printStackTrace();
-                }
+                    try {
+                        consumer.commitSync(Map.of(new TopicPartition(topicName, partition), new OffsetAndMetadata(offset + 1)));
+                    } catch (CommitFailedException commitFailedException) {
 
+                        System.err.printf("Skip commit for %s-%d@%d(msgId=%s) due to error: %s%n", topic, partition, offset, msgKey, commitFailedException.getMessage());
+
+                        commitFailedException.printStackTrace();
+                    }
+                }
             }
         } catch (Exception e) {
             e.printStackTrace();
@@ -60,8 +66,20 @@ public class BasicConsumer {
         }
     }
 
-    private static void atomicTransaction(String msgId, String acctId, BigDecimal amount)
+    private static void atomicTransaction(String msgId, String msgValue)
             throws SQLException {
+        if (msgId == null || msgId.isBlank() || msgValue == null) {
+            throw new IllegalArgumentException("Invalid message key or value = " + msgId);
+        }
+
+        String[] valueArr = msgValue.split(",");
+        if (valueArr.length < 2) {
+            throw new IllegalArgumentException("Malformed msgValue: " + msgValue);
+        }
+
+        String acctId = valueArr[0].trim();
+        BigDecimal amount = new BigDecimal(valueArr[1].trim());
+
         ConnectorFactory connectorFactory = new ConnectorFactory();
         ConnectorFactory.ConnectElement connectElement = connectorFactory.createConnector();
         Long key = connectElement.getKey();
@@ -78,49 +96,69 @@ public class BasicConsumer {
             for (int attempt = 1; attempt <= maxRetries; attempt++) {
                 try {
                     insertProcessedMessage(connection, msgId);
+
                     insertTransferLedgerMessage(connection, msgId, acctId, amount);
-                    updateAccountBalance(connection, acctId, amount);
-                    connection.commit();
-                    committed = true;
-                    break;
-                } catch (SQLException e) {
-                    lastException = e;
-                    try {
-                        connection.rollback();
-                    } catch (SQLException rollbackEx) {
-                        e.addSuppressed(rollbackEx);
+
+                    int affected = updateAccountBalance(connection, acctId, amount);
+                    if (affected == 0) {
+                        throw new NonRetryableTransactionException("Account Not found: " + acctId);
                     }
+                    connection.commit();
+                    return;
+                } catch (NonRetryableTransactionException non) {
+                    rollbackQuietly(connection);
+                    insertDeadLetter(connection, msgId, msgValue, non.getMessage());
+                    return;
+//                    throw non;
+                } catch (SQLException e) {
+                    rollbackQuietly(connection);
+                    String sqlState = e.getSQLState();
 
-
-                    if ("23505".equals(e.getSQLState())) {
+                    if (SQL_STATE_UNIQUE_VIOLATION.equalsIgnoreCase(e.getSQLState())) {
                         System.out.println("Duplicate message_id ignored:" + msgId);
                         return;
                     }
-                    System.err.printf("Attempt %d/%d failed for msgId=%s: %s %n", attempt, maxRetries, msgId, e.getMessage());
-                } catch (Exception e) {
+                    if (SQL_STATE_NUMERIC_OVERFLOW.equalsIgnoreCase(e.getSQLState())) {
+                        insertDeadLetter(connection, msgId, msgValue, "Numeric overflow for msgId=" + msgId);
+//                        throw new NonRetryableTransactionException("Numeric overflow for msgId=" + msgId);
+                        return;
+                    }
+
                     lastException = e;
-                    try {
-                        connection.rollback();
-                    } catch (SQLException rollbackEx) {
-                        e.addSuppressed(rollbackEx);
+
+                    System.err.printf("Attempt %d/%d failed for msgId=%s: %s %n", attempt, maxRetries, msgId, e.getMessage());
+
+                    if (!SQL_STATE_DEADLOCK.equalsIgnoreCase(sqlState) && attempt == maxRetries) {
+                        break;
                     }
                 }
             }
-
-            if (!committed && lastException != null) {
-                if (lastException instanceof SQLException sqlEx) {
-                    throw sqlEx;
-                }
-                throw new SQLException("Transaction failed after" + maxRetries + "attempts", lastException);
-            }
-
-
+            throw new RuntimeException("Transaction failed after " + maxRetries + "attempts for msgId= " + msgId, lastException);
+//
         } finally {
             try {
                 connection.setAutoCommit(originalAutoCommit);
             } catch (SQLException ignored) {
             }
             connectorFactory.close(key);
+        }
+    }
+
+    private static void rollbackQuietly(Connection connection) {
+        try {
+            connection.rollback();
+        } catch (SQLException e) {
+            System.err.println("Rollback failed: " + e.getMessage());
+        }
+    }
+
+    private static final class NonRetryableTransactionException extends RuntimeException {
+        NonRetryableTransactionException(String message) {
+            super(message);
+        }
+
+        NonRetryableTransactionException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 
@@ -143,12 +181,23 @@ public class BasicConsumer {
         }
     }
 
-    static void updateAccountBalance(Connection connection, String acctId, BigDecimal amount) throws SQLException {
+    static void insertDeadLetter(Connection connection, String messageId, String msgValue, String errorReason)
+            throws SQLException {
+        String insertSql = "INSERT INTO dead_letter (message_id, msg_value, error_reason) VALUES (?, ?, ?)";
+        try (PreparedStatement preparedStatement = connection.prepareStatement(insertSql)) {
+            preparedStatement.setString(1, messageId);
+            preparedStatement.setString(2, msgValue);
+            preparedStatement.setString(3, errorReason);
+            preparedStatement.executeUpdate();
+        }
+    }
+
+    static int updateAccountBalance(Connection connection, String acctId, BigDecimal amount) throws SQLException {
         String updateSql = "UPDATE account_balance SET balance = balance + ? WHERE account_id = ?";
         try (PreparedStatement preparedStatement = connection.prepareStatement(updateSql)) {
             preparedStatement.setBigDecimal(1, amount);
             preparedStatement.setString(2, acctId);
-            preparedStatement.executeUpdate();
+            return preparedStatement.executeUpdate();
         }
     }
 }
