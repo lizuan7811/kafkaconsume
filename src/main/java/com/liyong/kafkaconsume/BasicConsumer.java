@@ -48,7 +48,7 @@ public class BasicConsumer {
 
                     try {
                         atomicTransaction(msgKey, msgValue);
-                    } catch (Exception e) {
+                    } catch (IllegalArgumentException | NonRetryableTransactionException e) {
                         insertDeadLetter(msgKey, msgValue, "Occur exception, save to dead lock table, msgId=" + msgKey + ", " + e.getMessage());
                     }
 
