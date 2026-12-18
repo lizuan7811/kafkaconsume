@@ -46,9 +46,14 @@ public class BasicConsumer {
                     String msgValue = record.value();
                     System.out.println(topic + "-" + partition + "-" + offset + " : (" + record.key() + ", " + record.value() + ")");
 
-                    atomicTransaction(msgKey, msgValue);
+                    try {
+                        atomicTransaction(msgKey, msgValue);
+                    } catch (Exception e) {
+                        insertDeadLetter(msgKey, msgValue, "Occur exception, save to dead lock table, msgId=" + msgKey + ", " + e.getMessage());
+                    }
 
                     try {
+//                        Thread.sleep(15000);
                         consumer.commitSync(Map.of(new TopicPartition(topicName, partition), new OffsetAndMetadata(offset + 1)));
                     } catch (CommitFailedException commitFailedException) {
 
@@ -107,9 +112,8 @@ public class BasicConsumer {
                     return;
                 } catch (NonRetryableTransactionException non) {
                     rollbackQuietly(connection);
-                    insertDeadLetter(connection, msgId, msgValue, non.getMessage());
-                    return;
-//                    throw non;
+//                    return;
+                    throw non;
                 } catch (SQLException e) {
                     rollbackQuietly(connection);
                     String sqlState = e.getSQLState();
@@ -119,9 +123,8 @@ public class BasicConsumer {
                         return;
                     }
                     if (SQL_STATE_NUMERIC_OVERFLOW.equalsIgnoreCase(e.getSQLState())) {
-                        insertDeadLetter(connection, msgId, msgValue, "Numeric overflow for msgId=" + msgId);
-//                        throw new NonRetryableTransactionException("Numeric overflow for msgId=" + msgId);
-                        return;
+                        throw new NonRetryableTransactionException("Numeric overflow for msgId=" + msgId);
+//                        return;
                     }
 
                     lastException = e;
@@ -181,10 +184,12 @@ public class BasicConsumer {
         }
     }
 
-    static void insertDeadLetter(Connection connection, String messageId, String msgValue, String errorReason)
+    static void insertDeadLetter(String messageId, String msgValue, String errorReason)
             throws SQLException {
-        String insertSql = "INSERT INTO dead_letter (message_id, msg_value, error_reason) VALUES (?, ?, ?)";
-        try (PreparedStatement preparedStatement = connection.prepareStatement(insertSql)) {
+        String insertSql = "INSERT INTO dead_letter (message_id, msg_value, error_reason) VALUES (?, ?, ?) ON CONFLICT (message_id) DO NOTHING;";
+        ConnectorFactory connectorFactory = new ConnectorFactory();
+        ConnectorFactory.ConnectElement connectElement = connectorFactory.createConnector();
+        try (Connection connection = connectElement.getConnection(); PreparedStatement preparedStatement = connection.prepareStatement(insertSql)) {
             preparedStatement.setString(1, messageId);
             preparedStatement.setString(2, msgValue);
             preparedStatement.setString(3, errorReason);

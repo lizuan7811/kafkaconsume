@@ -1,5 +1,9 @@
 package com.liyong.kafkaconsume;
 
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+import lombok.SuperBuilder;
 import org.apache.kafka.clients.producer.*;
 
 import java.security.SecureRandom;
@@ -33,6 +37,9 @@ public class BasicProducer {
         try {
             System.out.println("Start sending message");
             int msgidRange = UUIDLISTTABLE.size();
+
+//            testSent(producer, topicNmae);
+
             for (int i = 0; i < 1000; ++i) {
                 String msgId = UUIDLISTTABLE.get(i % msgidRange);
 
@@ -61,6 +68,66 @@ public class BasicProducer {
         } finally {
             producer.close();
             System.out.println("Message sending compled!");
+        }
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @SuperBuilder
+    public static class TestDto {
+        private String key;
+        private String value;
+    }
+
+    /**
+     * 1. key=test-A-001      value=ACC-001,10234
+     * 2. key=test-A-001      value=ACC-001,10234   ← 重複，應被忽略
+     * 3. key=test-A-001      value=ACC-001,10234   ← 重複，應被忽略
+     * 4. key=test-poison-001 value=NOPE-999,100    ← 帳號不存在，進 DLQ
+     * 5. key=test-A-002      value=ACC-001,100      ← 正常，應入帳
+     * ＝＝＝
+     * 6. key=test-format-001  value=BADFORMAT     ← 沒逗號，格式錯誤，進 DLQ
+     * 7. key=test-format-001  value=BADFORMAT     ← 同一筆重送，dead_letter 不應多一筆
+     * 8. key=test-amount-001  value=ACC-001,abc   ← 金額解析失敗，進 DLQ
+     * 9. key=test-A-003       value=ACC-001,1     ← 正常，應入帳
+     *
+     * key=test-amount-001  value=ACC-001,abc
+     */
+    private static void testSent(Producer<String, String> producer, String topicNmae) {
+        List<TestDto> testList = new ArrayList<>();
+//        testList.add(TestDto.builder().key("test-A-001").value("ACC-001,10234").build());
+//        testList.add(TestDto.builder().key("test-A-001").value("ACC-001,10234").build());
+//        testList.add(TestDto.builder().key("test-A-001").value("ACC-001,10234").build());
+//        testList.add(TestDto.builder().key("test-poison-001").value("NOPE-999,100").build());
+//        testList.add(TestDto.builder().key("test-A-002").value("ACC-001,100").build());
+
+//        testList.add(TestDto.builder().key("format-001").value("BADFORMAT").build());
+//        testList.add(TestDto.builder().key("format-001").value("BADFORMAT").build());
+//        testList.add(TestDto.builder().key("format-001").value("ACC-001,abc").build());
+//        testList.add(TestDto.builder().key("test-A-003").value("ACC-001,1").build());
+
+//        testList.add(TestDto.builder().key("test-amount-001").value("ACC-001,abc").build());
+        testList.add(TestDto.builder().key("test-B-001").value("ACC-001,500").build());
+
+        int i = 0;
+        for (TestDto testDto : testList) {
+            final int seq = i++;
+            producer.send(new ProducerRecord<>(topicNmae, testDto.getKey(), testDto.getValue()), (metadata, exception) -> {
+                if (exception != null) {
+                    System.err.printf("Failed to send #%d message - id: %s, value: [%s], error: %s%n",
+                            seq, testDto.getKey(), testDto.getValue(), exception.getMessage());
+                    return;
+                }
+                System.out.printf("Sent #%d message - id: %s, value: [%s] -> %s-%d@%d (ts=%d)%n",
+                        seq,
+                        testDto.getKey(),
+                        testDto.getValue(),
+                        metadata.topic(),
+                        metadata.partition(),
+                        metadata.offset(),
+                        metadata.timestamp());
+            });
         }
     }
 
